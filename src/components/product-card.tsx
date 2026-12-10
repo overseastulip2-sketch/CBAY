@@ -1,1 +1,3 @@
+'use client';
+
 export function ProductCard({ product }: { product: { id: string; name: string; price: string; category: string; image: string } }) { return <a className="product-card" href={`/products/${product.id}`}><div className="product-image" style={{ backgroundImage: `url('${product.image}')` }}><span className="image-tag">Curated</span><button aria-label={`Add ${product.name} to wishlist`} className="heart" onClick={(event) => { event.preventDefault(); alert('Sign in to save items to your wishlist.'); }}>♡</button></div><div className="product-meta"><span>{product.category}</span><strong>{product.name}</strong><b>{product.price}</b></div></a> }
