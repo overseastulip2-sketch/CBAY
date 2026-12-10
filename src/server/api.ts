@@ -1,23 +1,26 @@
-import { Router, type Request, type Response, type NextFunction } from 'express';
+import express, { Router, type Request, type Response, type NextFunction } from 'express';
 import rateLimit from 'express-rate-limit';
 import bcrypt from 'bcryptjs';
 import { jwtVerify, SignJWT } from 'jose';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { prisma } from '../lib/prisma';
 import { calculateCommission } from '../lib/commission';
 
 export const marketplaceApi = Router();
-marketplaceApi.use(expressJson());
-function expressJson() { return require('express').json({ limit: '32kb', verify: (req: Request & { rawBody?: Buffer }, _res: Response, body: Buffer) => { req.rawBody = Buffer.from(body); } }); }
+const webhookJson = express.json({ limit: '32kb', verify: (req: Request & { rawBody?: Buffer }, _res, body) => { req.rawBody = Buffer.from(body as Buffer); } });
+marketplaceApi.use(express.json({ limit: '32kb' }));
 const authLimiter = rateLimit({ windowMs: 60_000, limit: 8, standardHeaders: true, legacyHeaders: false });
 const checkoutLimiter = rateLimit({ windowMs: 60_000, limit: 5, standardHeaders: true, legacyHeaders: false });
+const uploadLimiter = rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: true, legacyHeaders: false });
 const secret = () => { const value = process.env.SESSION_SECRET; if (!value || value.length < 32) throw new Error('SESSION_SECRET is not configured'); return new TextEncoder().encode(value); };
 type SessionUser = { id: string; email: string; name: string; role: 'BUYER' | 'SELLER' | 'ADMIN' };
 async function session(request: Request): Promise<SessionUser | null> {
   try {
-    const token = request.cookies?.cbay_session ?? request.headers.cookie?.split(';').map(x => x.trim()).find(x => x.startsWith('cbay_session='))?.slice('cbay_session='.length);
+    const token = request.headers.cookie?.split(';').map(x => x.trim()).find(x => x.startsWith('cbay_session='))?.slice('cbay_session='.length);
     if (!token) return null;
     const { payload } = await jwtVerify(decodeURIComponent(token), secret());
     if (!payload.sub) return null;
@@ -27,124 +30,68 @@ async function session(request: Request): Promise<SessionUser | null> {
 }
 function requireUser(...roles: SessionUser['role'][]) { return async (req: Request, res: Response, next: NextFunction) => { const user = await session(req); if (!user) return res.status(401).json({ error: 'Authentication required.' }); if (roles.length && !roles.includes(user.role)) return res.status(403).json({ error: 'Insufficient permissions.' }); res.locals.user = user; next(); }; }
 function setSession(res: Response, token: string) { res.cookie('cbay_session', token, { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', path: '/', maxAge: 7 * 86400_000 }); }
-
+function originGuard(req: Request, res: Response, next: NextFunction) {
+  if (req.path === '/v1/payments/webhook') return next();
+  const origin = req.get('origin');
+  if (!origin) return res.status(403).json({ error: 'Origin header is required for state-changing requests.' });
+  try { if (new URL(origin).host !== req.get('host')) return res.status(403).json({ error: 'Cross-origin request rejected.' }); }
+  catch { return res.status(403).json({ error: 'Invalid request origin.' }); }
+  next();
+}
+marketplaceApi.use((req, res, next) => ['POST','PUT','PATCH','DELETE'].includes(req.method) ? originGuard(req,res,next) : next());
 marketplaceApi.get('/health', (_req, res) => res.json({ status: 'ok', service: 'cbay-api', time: new Date().toISOString() }));
+
 marketplaceApi.post('/v1/auth/register', authLimiter, async (req, res) => {
-  const schema = z.object({ email: z.email().max(254).transform(v => v.toLowerCase()), password: z.string().min(10).max(128), name: z.string().trim().min(2).max(80), role: z.enum(['BUYER', 'SELLER']).default('BUYER'), storeName: z.string().trim().min(2).max(60).optional() });
+  const schema = z.object({ email: z.email().max(254).transform(v => v.toLowerCase()), password: z.string().min(10).max(128), name: z.string().trim().min(2).max(80), role: z.enum(['BUYER','SELLER']).default('BUYER'), storeName: z.string().trim().min(2).max(60).optional() });
   const parsed = schema.safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: 'Invalid registration details.' });
   const input = parsed.data;
   if (input.role === 'SELLER' && !input.storeName) return res.status(400).json({ error: 'A store name is required for seller accounts.' });
   try {
-    const user = await prisma.user.create({ data: { email: input.email, name: input.name, passwordHash: await bcrypt.hash(input.password, 12), role: input.role, buyerProfile: input.role === 'BUYER' ? { create: {} } : undefined, sellerProfile: input.role === 'SELLER' ? { create: { storeName: input.storeName! } } : undefined }, select: { id: true, email: true, name: true, role: true } });
-    const token = await new SignJWT({}).setProtectedHeader({ alg: 'HS256' }).setSubject(user.id).setIssuedAt().setExpirationTime('7d').sign(secret());
-    setSession(res, token); return res.status(201).json({ user });
-  } catch { return res.status(409).json({ error: 'Account email or store name is already in use.' }); }
+    const user = await prisma.user.create({ data: { email: input.email, name: input.name, passwordHash: await bcrypt.hash(input.password,12), role: input.role, buyerProfile: input.role === 'BUYER' ? { create:{} } : undefined, sellerProfile: input.role === 'SELLER' ? { create:{storeName:input.storeName!} } : undefined }, select:{id:true,email:true,name:true,role:true} });
+    const token = await new SignJWT({}).setProtectedHeader({alg:'HS256'}).setSubject(user.id).setIssuedAt().setExpirationTime('7d').sign(secret()); setSession(res,token); return res.status(201).json({user});
+  } catch { return res.status(409).json({error:'Account email or store name is already in use.'}); }
 });
-marketplaceApi.post('/v1/auth/login', authLimiter, async (req, res) => {
-  const parsed = z.object({ email: z.email().transform(v => v.toLowerCase()), password: z.string().min(1).max(128) }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Invalid sign-in request.' });
-  const user = await prisma.user.findUnique({ where: { email: parsed.data.email } });
-  if (!user || user.disabledAt || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) return res.status(401).json({ error: 'Email or password is incorrect.' });
-  const token = await new SignJWT({}).setProtectedHeader({ alg: 'HS256' }).setSubject(user.id).setIssuedAt().setExpirationTime('7d').sign(secret());
-  setSession(res, token); return res.json({ user: { id: user.id, email: user.email, name: user.name, role: user.role } });
+marketplaceApi.post('/v1/auth/login', authLimiter, async (req,res) => {
+  const parsed=z.object({email:z.email().transform(v=>v.toLowerCase()),password:z.string().min(1).max(128)}).safeParse(req.body); if(!parsed.success)return res.status(400).json({error:'Invalid sign-in request.'});
+  const user=await prisma.user.findUnique({where:{email:parsed.data.email}}); if(!user||user.disabledAt||!(await bcrypt.compare(parsed.data.password,user.passwordHash)))return res.status(401).json({error:'Email or password is incorrect.'});
+  const token=await new SignJWT({}).setProtectedHeader({alg:'HS256'}).setSubject(user.id).setIssuedAt().setExpirationTime('7d').sign(secret());setSession(res,token);return res.json({user:{id:user.id,email:user.email,name:user.name,role:user.role}});
 });
-marketplaceApi.post('/v1/auth/logout', (_req, res) => { res.clearCookie('cbay_session', { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', path: '/' }); res.status(204).end(); });
-marketplaceApi.get('/v1/products', async (req, res) => {
-  const query = z.object({ q: z.string().trim().max(100).optional(), category: z.string().optional(), sort: z.enum(['newest', 'price_asc', 'price_desc']).default('newest'), page: z.coerce.number().int().min(1).max(1000).default(1) }).safeParse(req.query);
-  if (!query.success) return res.status(400).json({ error: 'Invalid search filters.' });
-  const { q, category, sort, page } = query.data;
-  const products = await prisma.product.findMany({ where: { status: 'ACTIVE', seller: { status: 'APPROVED' }, ...(q ? { name: { contains: q, mode: 'insensitive' } } : {}), ...(category ? { category: { slug: category } } : {}) }, include: { category: { select: { name: true, slug: true } }, images: { orderBy: { sortOrder: 'asc' }, take: 1 }, seller: { select: { storeName: true } } }, orderBy: sort === 'price_asc' ? { price: 'asc' } : sort === 'price_desc' ? { price: 'desc' } : { createdAt: 'desc' }, take: 24, skip: (page - 1) * 24 });
-  return res.json({ products, page });
-});
-marketplaceApi.get('/v1/categories', async (_req, res) => res.json(await prisma.category.findMany({ orderBy: { name: 'asc' } })));
-marketplaceApi.post('/v1/cart/items', requireUser('BUYER'), async (req, res) => {
-  const parsed = z.object({ productId: z.string().min(1), quantity: z.number().int().min(1).max(99) }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Invalid cart item.' });
-  const user: SessionUser = res.locals.user;
-  const product = await prisma.product.findFirst({ where: { id: parsed.data.productId, status: 'ACTIVE', seller: { status: 'APPROVED' }, stock: { gte: parsed.data.quantity } } });
-  if (!product) return res.status(409).json({ error: 'Product unavailable or stock insufficient.' });
-  const cart = await prisma.cart.upsert({ where: { userId: user.id }, create: { userId: user.id }, update: {} });
-  const item = await prisma.cartItem.upsert({ where: { cartId_productId: { cartId: cart.id, productId: product.id } }, create: { cartId: cart.id, productId: product.id, quantity: parsed.data.quantity }, update: { quantity: parsed.data.quantity } });
-  return res.status(200).json({ item });
-});
-marketplaceApi.get('/v1/cart', requireUser('BUYER'), async (_req, res) => {
-  const user: SessionUser = res.locals.user;
-  const cart = await prisma.cart.findUnique({ where: { userId: user.id }, include: { items: { include: { product: { include: { images: { take: 1, orderBy: { sortOrder: 'asc' } }, seller: { select: { storeName: true, status: true } } } } } } } });
-  return res.json(cart ?? { items: [] });
-});
-marketplaceApi.post('/v1/checkout', checkoutLimiter, requireUser('BUYER'), async (_req, res) => {
-  const user: SessionUser = res.locals.user;
-  try {
-    const result = await prisma.$transaction(async tx => {
-      const cart = await tx.cart.findUnique({ where: { userId: user.id }, include: { items: { include: { product: { include: { seller: true } } } } } });
-      if (!cart?.items.length) throw new Error('Cart is empty.');
-      const items = cart.items;
-      if (items.some(i => i.product.status !== 'ACTIVE' || i.product.seller.status !== 'APPROVED' || i.product.stock < i.quantity)) throw new Error('A product is unavailable or stock changed.');
-      const totalCents = items.reduce((sum, i) => sum + Math.round(Number(i.product.price) * 100) * i.quantity, 0);
-      if (!Number.isSafeInteger(totalCents) || totalCents <= 0) throw new Error('Invalid cart total.');
-      for (const i of items) {
-        const changed = await tx.product.updateMany({ where: { id: i.productId, status: 'ACTIVE', stock: { gte: i.quantity } }, data: { stock: { decrement: i.quantity } } });
-        if (changed.count !== 1) throw new Error('Product stock changed. Please retry.');
-      }
-      const total = new Prisma.Decimal((totalCents / 100).toFixed(2));
-      const order = await tx.order.create({ data: { userId: user.id, subtotal: total, total, currency: items[0].product.currency, items: { create: items.map(i => { const lineCents = Math.round(Number(i.product.price) * 100) * i.quantity; const split = calculateCommission(lineCents / 100); return { productId: i.productId, sellerId: i.product.sellerId, name: i.product.name, quantity: i.quantity, unitPrice: i.product.price, lineTotal: new Prisma.Decimal((lineCents / 100).toFixed(2)), commissionRate: new Prisma.Decimal('0.1000'), commissionAmount: split.commissionAmount, sellerAmount: split.sellerAmount }; }) } } });
-      const payment = await tx.payment.create({ data: { orderId: order.id, provider: process.env.PAYMENT_PROVIDER || 'manual', providerReference: `cbay_${order.id}`, amount: total, currency: order.currency } });
-      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
-      return { orderId: order.id, paymentId: payment.id, total: total.toFixed(2), currency: order.currency, paymentStatus: 'PENDING' };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    return res.status(202).json({ ...result, message: 'Order reserved. Payment provider integration must be configured before this order can be paid.' });
-  } catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : 'Checkout failed.' }); }
-});
+marketplaceApi.post('/v1/auth/logout', (_req,res)=>{res.clearCookie('cbay_session',{httpOnly:true,secure:process.env.NODE_ENV==='production',sameSite:'lax',path:'/'});res.status(204).end();});
+marketplaceApi.get('/v1/products',async(req,res)=>{const parsed=z.object({q:z.string().trim().max(100).optional(),category:z.string().optional(),sort:z.enum(['newest','price_asc','price_desc']).default('newest'),page:z.coerce.number().int().min(1).max(1000).default(1)}).safeParse(req.query);if(!parsed.success)return res.status(400).json({error:'Invalid search filters.'});const{q,category,sort,page}=parsed.data;const products=await prisma.product.findMany({where:{status:'ACTIVE',seller:{status:'APPROVED'},...(q?{name:{contains:q,mode:'insensitive'}}:{}),...(category?{category:{slug:category}}:{})},include:{category:{select:{name:true,slug:true}},images:{orderBy:{sortOrder:'asc'},take:1},seller:{select:{storeName:true}}},orderBy:sort==='price_asc'?{price:'asc'}:sort==='price_desc'?{price:'desc'}:{createdAt:'desc'},take:24,skip:(page-1)*24});return res.json({products,page});});
+marketplaceApi.get('/v1/categories',async(_req,res)=>res.json(await prisma.category.findMany({orderBy:{name:'asc'}})));
+marketplaceApi.post('/v1/cart/items',requireUser('BUYER'),async(req,res)=>{const parsed=z.object({productId:z.string().min(1),quantity:z.number().int().min(1).max(99)}).safeParse(req.body);if(!parsed.success)return res.status(400).json({error:'Invalid cart item.'});const user:SessionUser=res.locals.user;const product=await prisma.product.findFirst({where:{id:parsed.data.productId,status:'ACTIVE',seller:{status:'APPROVED'},stock:{gte:parsed.data.quantity}}});if(!product)return res.status(409).json({error:'Product unavailable or stock insufficient.'});const cart=await prisma.cart.upsert({where:{userId:user.id},create:{userId:user.id},update:{}});const item=await prisma.cartItem.upsert({where:{cartId_productId:{cartId:cart.id,productId:product.id}},create:{cartId:cart.id,productId:product.id,quantity:parsed.data.quantity},update:{quantity:parsed.data.quantity}});return res.json({item});});
+marketplaceApi.get('/v1/cart',requireUser('BUYER'),async(_req,res)=>{const user:SessionUser=res.locals.user;const cart=await prisma.cart.findUnique({where:{userId:user.id},include:{items:{include:{product:{include:{images:{take:1,orderBy:{sortOrder:'asc'}},seller:{select:{storeName:true,status:true}}}}}}}});return res.json(cart??{items:[]});});
 
-const webhookSchema = z.object({ id: z.string().min(1).max(200), type: z.enum(['payment.succeeded', 'payment.failed', 'payment.refunded']), paymentReference: z.string().min(1).max(200), amount: z.number().finite().nonnegative(), currency: z.string().length(3).transform(v => v.toUpperCase()) });
-marketplaceApi.post('/v1/payments/webhook', async (req: Request & { rawBody?: Buffer }, res) => {
-  const signingSecret = process.env.PAYMENT_WEBHOOK_SECRET;
-  if (!signingSecret || process.env.PAYMENT_PROVIDER === 'manual') return res.status(503).json({ error: 'Payment provider webhook is not configured.' });
-  const signature = req.header('x-provider-signature') ?? '';
-  const expected = createHmac('sha256', signingSecret).update(req.rawBody ?? Buffer.alloc(0)).digest();
-  let received: Buffer; try { received = Buffer.from(signature.replace(/^sha256=/, ''), 'hex'); } catch { received = Buffer.alloc(0); }
-  if (received.length !== expected.length || !timingSafeEqual(received, expected)) return res.status(401).json({ error: 'Invalid payment signature.' });
-  const parsed = webhookSchema.safeParse(req.body); if (!parsed.success) return res.status(400).json({ error: 'Invalid payment event.' });
-  const event = parsed.data;
-  try {
-    await prisma.$transaction(async tx => {
-      const payment = await tx.payment.findUnique({ where: { providerReference: event.paymentReference }, include: { order: { include: { items: true } } } });
-      if (!payment) throw new Error('Unknown payment reference.');
-      if (payment.amount.toFixed(2) !== event.amount.toFixed(2) || payment.currency !== event.currency) throw new Error('Payment amount or currency mismatch.');
-      await tx.paymentEvent.create({ data: { eventId: event.id, paymentId: payment.id, eventType: event.type, providerReference: event.paymentReference } });
-      if (event.type === 'payment.succeeded') {
-        if (payment.status !== 'PENDING') { if (payment.status === 'SUCCEEDED') return; throw new Error('Payment is not eligible for success.'); }
-        await tx.payment.update({ where: { id: payment.id }, data: { status: 'SUCCEEDED' } });
-        await tx.order.update({ where: { id: payment.orderId }, data: { status: 'PAID' } });
-        for (const item of payment.order.items) await tx.commission.create({ data: { orderId: payment.orderId, orderItemId: item.id, rate: item.commissionRate, amount: item.commissionAmount } });
-      } else if (event.type === 'payment.failed') {
-        if (payment.status === 'PENDING') { await tx.payment.update({ where: { id: payment.id }, data: { status: 'FAILED' } }); await tx.order.update({ where: { id: payment.orderId }, data: { status: 'CANCELLED' } }); }
-      } else {
-        if (payment.status !== 'SUCCEEDED') throw new Error('Only successful payments may be refunded.');
-        await tx.payment.update({ where: { id: payment.id }, data: { status: 'REFUNDED' } });
-        await tx.order.update({ where: { id: payment.orderId }, data: { status: 'REFUNDED' } });
-        for (const item of payment.order.items) {
-          await tx.orderItem.update({ where: { id: item.id }, data: { refundedAmount: item.lineTotal } });
-          await tx.commission.updateMany({ where: { orderItemId: item.id }, data: { adjustment: { decrement: item.commissionAmount } } });
-          await tx.product.update({ where: { id: item.productId }, data: { stock: { increment: item.quantity } } });
-        }
-      }
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    return res.json({ received: true });
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return res.json({ received: true, duplicate: true });
-    return res.status(400).json({ error: error instanceof Error ? error.message : 'Could not apply payment event.' });
-  }
-});
-marketplaceApi.get('/v1/admin/metrics', requireUser('ADMIN'), async (_req, res) => {
-  const [buyers, sellers, products, orders, commissions] = await Promise.all([
-    prisma.user.count({ where: { role: 'BUYER' } }), prisma.sellerProfile.count(), prisma.product.count(), prisma.order.count(),
-    prisma.commission.aggregate({ _sum: { amount: true, adjustment: true } })
-  ]);
-  const commissionTotal = Number(commissions._sum.amount ?? 0) + Number(commissions._sum.adjustment ?? 0);
-  return res.json({ buyers, sellers, products, orders, commissionTotal: commissionTotal.toFixed(2) });
-});
-marketplaceApi.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('CBAY API request failed', error instanceof Error ? error.message : 'unknown error');
-  if (!res.headersSent) res.status(500).json({ error: 'An unexpected error occurred.' });
-});
+marketplaceApi.post('/v1/checkout',checkoutLimiter,requireUser('BUYER'),async(_req,res)=>{const user:SessionUser=res.locals.user;try{const result=await prisma.$transaction(async tx=>{const cart=await tx.cart.findUnique({where:{userId:user.id},include:{items:{include:{product:{include:{seller:true}}}}}});if(!cart?.items.length)throw new Error('Cart is empty.');const items=cart.items;if(items.some(i=>i.product.status!=='ACTIVE'||i.product.seller.status!=='APPROVED'||i.product.stock<i.quantity))throw new Error('A product is unavailable or stock changed.');const currencies=new Set(items.map(i=>i.product.currency.toUpperCase()));if(currencies.size!==1)throw new Error('Cart contains multiple currencies. Split the cart into one currency per order.');const totalCents=items.reduce((sum,i)=>sum+Math.round(Number(i.product.price)*100)*i.quantity,0);if(!Number.isSafeInteger(totalCents)||totalCents<=0)throw new Error('Invalid cart total.');for(const i of items){const changed=await tx.product.updateMany({where:{id:i.productId,status:'ACTIVE',stock:{gte:i.quantity}},data:{stock:{decrement:i.quantity}}});if(changed.count!==1)throw new Error('Product stock changed. Please retry.');}const total=new Prisma.Decimal((totalCents/100).toFixed(2));const order=await tx.order.create({data:{userId:user.id,subtotal:total,total,currency:items[0].product.currency.toUpperCase(),items:{create:items.map(i=>{const cents=Math.round(Number(i.product.price)*100)*i.quantity;const split=calculateCommission(cents/100);return{productId:i.productId,sellerId:i.product.sellerId,name:i.product.name,quantity:i.quantity,unitPrice:i.product.price,lineTotal:new Prisma.Decimal((cents/100).toFixed(2)),commissionRate:new Prisma.Decimal('0.1000'),commissionAmount:split.commissionAmount,sellerAmount:split.sellerAmount};})}}});const payment=await tx.payment.create({data:{orderId:order.id,provider:process.env.PAYMENT_PROVIDER||'manual',providerReference:`cbay_${order.id}`,amount:total,currency:order.currency}});await tx.cartItem.deleteMany({where:{cartId:cart.id}});return{orderId:order.id,paymentId:payment.id,total:total.toFixed(2),currency:order.currency,paymentStatus:'PENDING'};},{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});return res.status(202).json({...result,message:'Pending order created; configure a real provider adapter before attempting payment.'});}catch(error){return res.status(409).json({error:error instanceof Error?error.message:'Checkout failed.'});}});
+
+async function releaseInventory(tx:Prisma.TransactionClient,paymentId:string,orderId:string){const marker=`inventory-release:${paymentId}`;try{await tx.paymentEvent.create({data:{eventId:marker,paymentId,eventType:'inventory.released',providerReference:`cbay_${orderId}`}});}catch(error){if(error instanceof Prisma.PrismaClientKnownRequestError&&error.code==='P2002')return false;throw error;}const items=await tx.orderItem.findMany({where:{orderId},select:{productId:true,quantity:true}});for(const item of items)await tx.product.update({where:{id:item.productId},data:{stock:{increment:item.quantity}}});return true;}
+marketplaceApi.post('/v1/orders/:orderId/cancel',requireUser('BUYER'),async(req,res)=>{const user:SessionUser=res.locals.user;try{await prisma.$transaction(async tx=>{const order=await tx.order.findFirst({where:{id:req.params.orderId,userId:user.id},include:{payments:true}});if(!order)throw new Error('Order not found.');if(order.status!=='PENDING')throw new Error('Only unpaid pending orders can be cancelled.');const payment=order.payments[0];if(!payment)throw new Error('Payment record missing.');await tx.order.update({where:{id:order.id},data:{status:'CANCELLED'}});await tx.payment.update({where:{id:payment.id},data:{status:'FAILED'}});await releaseInventory(tx,payment.id,order.id);});return res.json({cancelled:true});}catch(error){return res.status(409).json({error:error instanceof Error?error.message:'Cancellation failed.'});}});
+// A scheduler may call this endpoint; it only expires pending payments older than the configured TTL.
+marketplaceApi.post('/v1/internal/payments/expire',async(req,res)=>{const key=process.env.PAYMENT_REAPER_SECRET;if(!key||req.get('authorization')!==`Bearer ${key}`)return res.status(401).json({error:'Unauthorized.'});const cutoff=new Date(Date.now()-30*60_000);const pending=await prisma.payment.findMany({where:{status:'PENDING',createdAt:{lt:cutoff}},include:{order:{include:{items:true}}},take:100});let expired=0;for(const payment of pending){try{await prisma.$transaction(async tx=>{const claimed=await tx.payment.updateMany({where:{id:payment.id,status:'PENDING'},data:{status:'FAILED'}});if(!claimed.count)return;await tx.order.updateMany({where:{id:payment.orderId,status:'PENDING'},data:{status:'CANCELLED'}});await releaseInventory(tx,payment.id,payment.orderId);});expired++;}catch{/* Retry on next scheduled run. */}}return res.json({expired});});
+
+const webhookSchema=z.object({id:z.string().min(1).max(200),type:z.enum(['payment.succeeded','payment.failed','payment.cancelled','payment.expired','payment.refunded']),paymentReference:z.string().min(1).max(200),amount:z.number().finite().nonnegative(),currency:z.string().length(3).transform(v=>v.toUpperCase())});
+marketplaceApi.post('/v1/payments/webhook',express.raw({type:'application/json',limit:'32kb'}),async(req:Request&{rawBody?:Buffer},res)=>{const signingSecret=process.env.PAYMENT_WEBHOOK_SECRET;if(!signingSecret||process.env.PAYMENT_PROVIDER==='manual')return res.status(503).json({error:'Payment provider webhook is not configured.'});const raw=Buffer.isBuffer(req.body)?req.body:Buffer.alloc(0);const signature=req.header('x-provider-signature')??'';const expected=createHmac('sha256',signingSecret).update(raw).digest();let supplied:Buffer;try{supplied=Buffer.from(signature.replace(/^sha256=/,''),'hex');}catch{supplied=Buffer.alloc(0);}if(supplied.length!==expected.length||!timingSafeEqual(supplied,expected))return res.status(401).json({error:'Invalid payment signature.'});let body:unknown;try{body=JSON.parse(raw.toString('utf8'));}catch{return res.status(400).json({error:'Invalid webhook JSON.'});}const parsed=webhookSchema.safeParse(body);if(!parsed.success)return res.status(400).json({error:'Invalid payment event.'});const event=parsed.data;try{const result=await prisma.$transaction(async tx=>{const payment=await tx.payment.findUnique({where:{providerReference:event.paymentReference},include:{order:{include:{items:true}}}});if(!payment)throw new Error('Unknown payment reference.');if(payment.amount.toFixed(2)!==event.amount.toFixed(2)||payment.currency.toUpperCase()!==event.currency)throw new Error('Payment amount or currency mismatch.');try{await tx.paymentEvent.create({data:{eventId:event.id,paymentId:payment.id,eventType:event.type,providerReference:event.paymentReference}});}catch(error){if(error instanceof Prisma.PrismaClientKnownRequestError&&error.code==='P2002')return{duplicate:true};throw error;}if(event.type==='payment.succeeded'){if(payment.status==='PENDING'){await tx.payment.update({where:{id:payment.id},data:{status:'SUCCEEDED'}});await tx.order.update({where:{id:payment.orderId},data:{status:'PAID'}});for(const item of payment.order.items)await tx.commission.upsert({where:{orderItemId:item.id},create:{orderId:payment.orderId,orderItemId:item.id,rate:item.commissionRate,amount:item.commissionAmount},update:{}});}else if(payment.status!=='SUCCEEDED')throw new Error('Payment is not eligible for success.');}else if(event.type==='payment.refunded'){if(payment.status!=='SUCCEEDED')throw new Error('Only successful payments may be refunded.');await tx.payment.update({where:{id:payment.id},data:{status:'REFUNDED'}});await tx.order.update({where:{id:payment.orderId},data:{status:'REFUNDED'}});for(const item of payment.order.items)await tx.commission.updateMany({where:{orderItemId:item.id},data:{adjustment:{decrement:item.commissionAmount}}});}else if(payment.status==='PENDING'){await tx.payment.update({where:{id:payment.id},data:{status:'FAILED'}});await tx.order.update({where:{id:payment.orderId},data:{status:'CANCELLED'}});await releaseInventory(tx,payment.id,payment.orderId);}return{duplicate:false};},{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});return res.json({received:true,...result});}catch(error){return res.status(400).json({error:error instanceof Error?error.message:'Could not apply payment event.'});}});
+
+const productSchema=z.object({name:z.string().trim().min(2).max(140).optional(),description:z.string().trim().min(10).max(5000).optional(),price:z.number().positive().max(10000000).optional(),stock:z.number().int().min(0).max(1000000).optional(),categoryId:z.string().optional(),currency:z.string().length(3).transform(v=>v.toUpperCase()).optional()});
+async function sellerProfile(userId:string){return prisma.sellerProfile.findUnique({where:{userId}});}
+marketplaceApi.get('/v1/seller/dashboard',requireUser('SELLER'),async(_req,res)=>{const user:SessionUser=res.locals.user;const seller=await sellerProfile(user.id);if(!seller)return res.status(404).json({error:'Seller profile not found.'});const [products,orders,commission]=await Promise.all([prisma.product.count({where:{sellerId:seller.id}}),prisma.orderItem.count({where:{sellerId:seller.id}}),prisma.commission.aggregate({where:{order:{status:{notIn:['CANCELLED','REFUNDED']}},orderItem:{sellerId:seller.id}},_sum:{amount:true,adjustment:true}})]);return res.json({storeName:seller.storeName,status:seller.status,products,orderItems:orders,commissionNet:(Number(commission._sum.amount??0)+Number(commission._sum.adjustment??0)).toFixed(2)});});
+marketplaceApi.get('/v1/seller/products',requireUser('SELLER'),async(_req,res)=>{const seller=await sellerProfile((res.locals.user as SessionUser).id);if(!seller)return res.status(404).json({error:'Seller profile not found.'});return res.json(await prisma.product.findMany({where:{sellerId:seller.id},include:{images:true},orderBy:{updatedAt:'desc'},take:100}));});
+marketplaceApi.post('/v1/seller/products',requireUser('SELLER'),async(req,res)=>{const user:SessionUser=res.locals.user;const seller=await sellerProfile(user.id);if(!seller)return res.status(404).json({error:'Seller profile not found.'});if(seller.status!=='APPROVED')return res.status(403).json({error:'Seller approval is required.'});const parsed=productSchema.extend({name:z.string().trim().min(2).max(140),description:z.string().trim().min(10).max(5000),price:z.number().positive(),stock:z.number().int().min(0),currency:z.string().length(3).default('USD')}).safeParse(req.body);if(!parsed.success)return res.status(400).json({error:'Invalid product.'});const input=parsed.data;const created=await prisma.product.create({data:{sellerId:seller.id,name:input.name,slug:`${input.name.toLowerCase().replace(/[^a-z0-9]+/g,'-')}-${randomUUID().slice(0,8)}`,description:input.description,price:input.price,stock:input.stock,currency:input.currency,categoryId:input.categoryId,status:'DRAFT'}});return res.status(201).json(created);});
+marketplaceApi.patch('/v1/seller/products/:id',requireUser('SELLER'),async(req,res)=>{const seller=await sellerProfile((res.locals.user as SessionUser).id);if(!seller)return res.status(404).json({error:'Seller profile not found.'});const parsed=productSchema.safeParse(req.body);if(!parsed.success||!Object.values(parsed.data).some(v=>v!==undefined))return res.status(400).json({error:'Invalid product update.'});const changed=await prisma.product.updateMany({where:{id:req.params.id,sellerId:seller.id},data:parsed.data});if(!changed.count)return res.status(404).json({error:'Product not found.'});return res.json(await prisma.product.findUnique({where:{id:req.params.id},include:{images:true}}));});
+marketplaceApi.put('/v1/seller/products/:id/inventory',requireUser('SELLER'),async(req,res)=>{const seller=await sellerProfile((res.locals.user as SessionUser).id);const parsed=z.object({stock:z.number().int().min(0).max(1000000)}).safeParse(req.body);if(!seller)return res.status(404).json({error:'Seller profile not found.'});if(!parsed.success)return res.status(400).json({error:'Invalid stock value.'});const changed=await prisma.product.updateMany({where:{id:req.params.id,sellerId:seller.id},data:{stock:parsed.data.stock}});return changed.count?res.json({stock:parsed.data.stock}):res.status(404).json({error:'Product not found.'});});
+marketplaceApi.get('/v1/seller/orders',requireUser('SELLER'),async(_req,res)=>{const seller=await sellerProfile((res.locals.user as SessionUser).id);if(!seller)return res.status(404).json({error:'Seller profile not found.'});const rows=await prisma.orderItem.findMany({where:{sellerId:seller.id},include:{order:{select:{id:true,status:true,createdAt:true,user:{select:{name:true}}}},product:{select:{id:true,name:true}}},orderBy:{order:{createdAt:'desc'}},take:100});return res.json(rows);});
+marketplaceApi.get('/v1/seller/earnings',requireUser('SELLER'),async(_req,res)=>{const seller=await sellerProfile((res.locals.user as SessionUser).id);if(!seller)return res.status(404).json({error:'Seller profile not found.'});const items=await prisma.orderItem.findMany({where:{sellerId:seller.id,order:{status:{notIn:['CANCELLED','REFUNDED']}}},select:{sellerAmount:true,commissionAmount:true,order:{select:{currency:true,status:true,createdAt:true}}},take:1000});return res.json({earnings:items.map(i=>({sellerAmount:i.sellerAmount.toFixed(2),commission:i.commissionAmount.toFixed(2),currency:i.order.currency,status:i.order.status,createdAt:i.order.createdAt}))});});
+
+const s3Config=()=>{const endpoint=process.env.S3_ENDPOINT,bucket=process.env.S3_BUCKET,region=process.env.S3_REGION||'auto',accessKeyId=process.env.S3_ACCESS_KEY_ID,secretAccessKey=process.env.S3_SECRET_ACCESS_KEY;if(!endpoint||!bucket||!accessKeyId||!secretAccessKey)throw new Error('S3-compatible storage is not configured.');return{endpoint,bucket,region,credentials:{accessKeyId,secretAccessKey}};};
+marketplaceApi.post('/v1/seller/products/:id/images/upload-url',uploadLimiter,requireUser('SELLER'),async(req,res)=>{const seller=await sellerProfile((res.locals.user as SessionUser).id);if(!seller)return res.status(404).json({error:'Seller profile not found.'});const product=await prisma.product.findFirst({where:{id:req.params.id,sellerId:seller.id}});if(!product)return res.status(404).json({error:'Product not found.'});const parsed=z.object({contentType:z.enum(['image/jpeg','image/png','image/webp']),size:z.number().int().positive().max(5*1024*1024)}).safeParse(req.body);if(!parsed.success)return res.status(400).json({error:'Only JPEG, PNG or WebP images up to 5 MB are accepted.'});try{const cfg=s3Config();const key=`products/${seller.id}/${product.id}/${randomUUID()}`;const client=new S3Client({endpoint:cfg.endpoint,region:cfg.region,credentials:cfg.credentials,forcePathStyle:true});const command=new PutObjectCommand({Bucket:cfg.bucket,Key:key,ContentType:parsed.data.contentType,Metadata:{sellerId:seller.id,productId:product.id}});const uploadUrl=await getSignedUrl(client,command,{expiresIn:300});const publicBase=process.env.S3_PUBLIC_BASE_URL;if(!publicBase)return res.status(503).json({error:'S3_PUBLIC_BASE_URL must be configured for image delivery.'});const url=`${publicBase.replace(/\/$/,'')}/${key}`;await prisma.productImage.create({data:{productId:product.id,url,alt:product.name}});return res.status(201).json({uploadUrl,url,method:'PUT',headers:{'Content-Type':parsed.data.contentType},expiresIn:300});}catch(error){return res.status(503).json({error:error instanceof Error?error.message:'Image storage unavailable.'});}});
+
+marketplaceApi.get('/v1/admin/metrics',requireUser('ADMIN'),async(_req,res)=>{const[buyers,sellers,products,orders,commission]=await Promise.all([prisma.user.count({where:{role:'BUYER'}}),prisma.sellerProfile.count(),prisma.product.count(),prisma.order.count(),prisma.commission.aggregate({where:{order:{status:{notIn:['CANCELLED','REFUNDED']} }},_sum:{amount:true,adjustment:true}})]);return res.json({buyers,sellers,products,orders,commissionTotal:(Number(commission._sum.amount??0)+Number(commission._sum.adjustment??0)).toFixed(2)});});
+marketplaceApi.patch('/v1/admin/sellers/:id/status',requireUser('ADMIN'),async(req,res)=>{const parsed=z.object({status:z.enum(['APPROVED','SUSPENDED','PENDING'])}).safeParse(req.body);if(!parsed.success)return res.status(400).json({error:'Invalid seller status.'});const seller=await prisma.sellerProfile.update({where:{id:req.params.id},data:{status:parsed.data.status,verifiedAt:parsed.data.status==='APPROVED'?new Date():null}}).catch(()=>null);if(!seller)return res.status(404).json({error:'Seller not found.'});return res.json({id:seller.id,status:seller.status});});
+marketplaceApi.patch('/v1/admin/products/:id/status',requireUser('ADMIN'),async(req,res)=>{const parsed=z.object({status:z.enum(['DRAFT','ACTIVE','ARCHIVED'])}).safeParse(req.body);if(!parsed.success)return res.status(400).json({error:'Invalid product status.'});const product=await prisma.product.update({where:{id:req.params.id},data:{status:parsed.data.status}}).catch(()=>null);return product?res.json({id:product.id,status:product.status}):res.status(404).json({error:'Product not found.'});});
+marketplaceApi.get('/v1/admin/orders',requireUser('ADMIN'),async(_req,res)=>res.json(await prisma.order.findMany({include:{items:true,payments:true},orderBy:{createdAt:'desc'},take:100})));
+marketplaceApi.patch('/v1/admin/orders/:id/status',requireUser('ADMIN'),async(req,res)=>{const parsed=z.object({status:z.enum(['PROCESSING','SHIPPED','DELIVERED','COMPLETED','CANCELLED'])}).safeParse(req.body);if(!parsed.success)return res.status(400).json({error:'Invalid order transition.'});const order=await prisma.order.findUnique({where:{id:req.params.id}});if(!order)return res.status(404).json({error:'Order not found.'});if(['CANCELLED','REFUNDED','PENDING'].includes(order.status))return res.status(409).json({error:'Order cannot be changed through fulfillment management.'});return res.json(await prisma.order.update({where:{id:order.id},data:{status:parsed.data.status}}));});
+marketplaceApi.get('/v1/admin/commissions',requireUser('ADMIN'),async(_req,res)=>res.json(await prisma.commission.findMany({include:{orderItem:{select:{name:true,sellerId:true,lineTotal:true,refundedAmount:true}},order:{select:{status:true,currency:true}}},orderBy:{createdAt:'desc'},take:200})));
+
+marketplaceApi.post('/v1/payments/webhook',webhookJson,(req:Request&{rawBody?:Buffer},res,next)=>{req.body=JSON.parse((req.rawBody??Buffer.alloc(0)).toString('utf8'));next();},async(req:Request&{rawBody?:Buffer},res)=>{
+  const signingSecret=process.env.PAYMENT_WEBHOOK_SECRET;if(!signingSecret||process.env.PAYMENT_PROVIDER==='manual')return res.status(503).json({error:'Payment provider webhook is not configured.'});const signature=req.header('x-provider-signature')??'';const expected=createHmac('sha256',signingSecret).update(req.rawBody??Buffer.alloc(0)).digest();let supplied:Buffer;try{supplied=Buffer.from(signature.replace(/^sha256=/,''),'hex');}catch{supplied=Buffer.alloc(0);}if(supplied.length!==expected.length||!timingSafeEqual(supplied,expected))return res.status(401).json({error:'Invalid payment signature.'});const parsed=webhookSchema.safeParse(req.body);if(!parsed.success)return res.status(400).json({error:'Invalid payment event.'});const event=parsed.data;try{const result=await prisma.$transaction(async tx=>{const payment=await tx.payment.findUnique({where:{providerReference:event.paymentReference},include:{order:{include:{items:true}}}});if(!payment)throw new Error('Unknown payment reference.');if(payment.amount.toFixed(2)!==event.amount.toFixed(2)||payment.currency.toUpperCase()!==event.currency)throw new Error('Payment amount or currency mismatch.');try{await tx.paymentEvent.create({data:{eventId:event.id,paymentId:payment.id,eventType:event.type,providerReference:event.paymentReference}});}catch(error){if(error instanceof Prisma.PrismaClientKnownRequestError&&error.code==='P2002')return{duplicate:true};throw error;}if(event.type==='payment.succeeded'){if(payment.status==='PENDING'){await tx.payment.update({where:{id:payment.id},data:{status:'SUCCEEDED'}});await tx.order.update({where:{id:payment.orderId},data:{status:'PAID'}});for(const item of payment.order.items)await tx.commission.upsert({where:{orderItemId:item.id},create:{orderId:payment.orderId,orderItemId:item.id,rate:item.commissionRate,amount:item.commissionAmount},update:{}});}else if(payment.status!=='SUCCEEDED')throw new Error('Payment is not eligible for success.');}else if(event.type==='payment.refunded'){if(payment.status!=='SUCCEEDED')throw new Error('Only successful payments may be refunded.');await tx.payment.update({where:{id:payment.id},data:{status:'REFUNDED'}});await tx.order.update({where:{id:payment.orderId},data:{status:'REFUNDED'}});for(const item of payment.order.items)await tx.commission.updateMany({where:{orderItemId:item.id},data:{adjustment:{decrement:item.commissionAmount}}});}else if(payment.status==='PENDING'){await tx.payment.update({where:{id:payment.id},data:{status:'FAILED'}});await tx.order.update({where:{id:payment.orderId},data:{status:'CANCELLED'}});await releaseInventory(tx,payment.id,payment.orderId);}return{duplicate:false};},{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});return res.json({received:true,...result});}catch(error){return res.status(400).json({error:error instanceof Error?error.message:'Could not apply payment event.'});}});
+marketplaceApi.use((error:unknown,_req:Request,res:Response,_next:NextFunction)=>{console.error('CBAY API request failed',error instanceof Error?error.message:'unknown error');if(!res.headersSent)res.status(500).json({error:'An unexpected error occurred.'});});

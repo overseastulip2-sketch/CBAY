@@ -13,5 +13,6 @@ const server = express();
 server.disable('x-powered-by');
 server.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
 server.use('/api', marketplaceApi);
-server.all('*', (request, response) => app.getRequestHandler()(request, response));
+// Express 5 path syntax: * must be named. The root route is handled explicitly too.
+server.all('/{*splat}', (request, response) => app.getRequestHandler()(request, response));
 server.listen(port, hostname, () => console.info(`CBAY listening at http://${hostname}:${port}`));
