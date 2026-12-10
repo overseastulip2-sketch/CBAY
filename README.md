@@ -35,6 +35,21 @@ The API expects `x-provider-signature: <hex HMAC-SHA256(raw request body, PAYMEN
 - `PAYMENT_API_KEY`: reserved for a future server-side provider adapter; currently unused.
 - `S3_*`: reserved placeholders; product image upload is not active.
 
+## Vercel deployment
+
+The Next.js app can run on Vercel without the custom `server.ts` process. The App Router serves the website and its `/api/*` routes; `api/v1/[...path].ts` exposes the existing Express `/api/v1/*` endpoints as a Vercel Node.js Function. The original Express custom server remains available for local development and Railway deployments. The checked-in `vercel.json` selects the Next.js framework, installs with `npm ci`, and uses the existing `npm run build` command (Prisma Client generation is included).
+
+1. Import `overseastulip2-sketch/CBAY` in Vercel and leave the project root as `.`. Confirm Framework Preset is **Next.js**, Install Command is `npm ci`, Build Command is `npm run build`, and Output Directory is the Next.js default.
+2. In Vercel **Settings → Environment Variables**, add `DATABASE_URL` with the PostgreSQL connection string from the Railway PostgreSQL service. Select the appropriate Production, Preview, and Development environments. Keep it server-only: do not use a `NEXT_PUBLIC_` name, commit it, put it in source control, or print it in build logs. You can also run `vercel env add DATABASE_URL production` and paste the value into the interactive prompt rather than putting the credential in a shell command.
+3. Add a unique `SESSION_SECRET` (at least 32 characters) and set `NEXT_PUBLIC_APP_URL` to the final HTTPS site origin. Keep `PAYMENT_PROVIDER=manual` until a real payment provider adapter has been implemented and audited. Add other server-only secrets only when their features are configured; never place them in `NEXT_PUBLIC_*` variables.
+4. Choose a Vercel Function region close to the Railway database region. Use Railway's pooled PostgreSQL connection URL when available; serverless function instances can otherwise open enough connections to exhaust a small database plan.
+5. Before deploying a schema change, review the checked-in Prisma migration and back up the Railway database. Apply approved migrations with `npm run db:migrate` against the intended Railway database. This runs `prisma migrate deploy`; do not use `prisma db push`, `prisma migrate dev`, or any database reset command against the production database. Vercel builds do not run migrations automatically.
+6. Deploy with Vercel's **Deploy** button or `vercel --prod` after configuring Production variables. Configure Preview variables separately; never copy Production credentials into Preview unless that is intentional and approved.
+
+Vercel does not start the custom Express listener in `server.ts`; Express requests run as serverless functions instead. The app has no persistent Express process or WebSocket server, but its in-memory rate limiters are per function instance and are not a shared production rate limit. Replace or back them with a shared store before relying on them for abuse protection. The payment-expiration endpoint also requires an external scheduler; it is not started automatically by Vercel. Function instances may be reused, but must not be relied on for durable state or background work.
+
+Railway remains the PostgreSQL host. The Vercel deployment does not create, migrate, reset, or otherwise modify the database as part of its build.
+
 ## Railway
 
 1. Create a Railway app and PostgreSQL service; set `DATABASE_URL` from the PostgreSQL reference.
