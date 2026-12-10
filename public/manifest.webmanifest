@@ -1,0 +1,1 @@
+{ "name": "CBAY", "short_name": "CBAY", "description": "A world of good finds", "start_url": "/", "display": "standalone", "background_color": "#f6f4ee", "theme_color": "#0b1f3a", "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }] }

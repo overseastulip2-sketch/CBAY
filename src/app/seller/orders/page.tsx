@@ -1,0 +1,2 @@
+import { requireRole } from '@/lib/auth';
+export default async function SellerOrdersPage(){const user=await requireRole('SELLER');return <main className="container page-shell"><h1 className="page-title">Seller orders</h1>{user?<p className="notice">Incoming orders and payouts are available after checkout/payment integrations are activated.</p>:<p className="notice">Seller access required. <a href="/login">Sign in</a></p>}</main>}

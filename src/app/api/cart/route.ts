@@ -1,0 +1,5 @@
+import { NextResponse } from 'next/server';
+import { currentUser } from '@/lib/auth';
+import { prisma } from '@/lib/prisma';
+import { cartSchema } from '@/lib/validation';
+export async function POST(request:Request){const user=await currentUser();if(!user)return NextResponse.json({error:'Sign in to add products to your cart.'},{status:401});try{const {productId,quantity}=cartSchema.parse(await request.json());const product=await prisma.product.findUnique({where:{id:productId},select:{id:true,stock:true,status:true}});if(!product||product.status!=='ACTIVE'||product.stock<quantity)return NextResponse.json({error:'Product unavailable or insufficient stock.'},{status:409});await prisma.cart.upsert({where:{userId:user.id},create:{userId:user.id,items:{create:{productId,quantity}}},update:{items:{upsert:{where:{cartId_productId:{cartId:(await prisma.cart.findUniqueOrThrow({where:{userId:user.id}})).id,productId}},create:{productId,quantity},update:{quantity}}}}});return NextResponse.json({ok:true});}catch{return NextResponse.json({error:'Could not update cart.'},{status:400});}}

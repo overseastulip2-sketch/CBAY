@@ -1,0 +1,2 @@
+import { NextResponse } from 'next/server';
+export async function POST(){if(process.env.PAYMENT_PROVIDER==='manual'||!process.env.PAYMENT_API_KEY||!process.env.PAYMENT_WEBHOOK_SECRET)return NextResponse.json({error:'Payments are not configured. No order has been marked paid.'},{status:503});return NextResponse.json({error:'Provider-specific payment adapter is not implemented. Configure and audit a supported provider adapter before accepting payments.'},{status:501});}
